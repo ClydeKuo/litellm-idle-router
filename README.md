@@ -145,6 +145,8 @@ The end-to-end tests (`tests/e2e/`) start an isolated environment on 127.0.0.1 f
 
 The test config uses a typical setup for this plugin (session_affinity, repin_on_failover, `num_retries: 2`, simple-shuffle, `allowed_fails: 1`) with two differences: background health checks are off and no database is attached.
 
+**Run the tests from a venv that is not inside a LiteLLM gateway project.** LiteLLM calls `load_dotenv()`, which searches upward from the litellm package directory, so a venv inside a gateway project would pick up that project's `.env` and its production `DATABASE_URL`. The harness guards against this (it drops `DATABASE_*` / `DIRECT_URL`, sets `PYTHON_DOTENV_DISABLED=1`, and aborts if the proxy log shows a database connection), but a separate venv is the safe default.
+
 | Acceptance criterion | Test |
 |---|---|
 | 1 All cards idle: 5 sequential new sessions land on 5 cards | `test_01_sequential_new_sessions_spread` |

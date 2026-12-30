@@ -145,6 +145,8 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[test]'   # 等价于安装 
 
 测试配置采用本插件的典型配置（session_affinity、repin_on_failover、`num_retries: 2`、simple-shuffle、`allowed_fails: 1`），只有两处不同：关闭了后台健康检查，不接数据库。
 
+**跑测试用的 venv 不要放在 LiteLLM 网关项目目录里面。**LiteLLM 会调用 `load_dotenv()`，从 litellm 包所在目录往上找 `.env`。venv 如果在网关项目里，就会读到那个项目的 `.env`，连上它的线上 `DATABASE_URL`。测试脚本已经加了防护：清掉 `DATABASE_*` / `DIRECT_URL`，设 `PYTHON_DOTENV_DISABLED=1`，日志里一出现连数据库的记录就中止。但最稳妥的还是用单独的 venv。
+
 | 验收项 | 测试 |
 |---|---|
 | 1 卡全空，连续 5 个新会话分到 5 张卡 | `test_01_sequential_new_sessions_spread` |

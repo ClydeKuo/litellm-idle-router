@@ -21,6 +21,8 @@ from tests.e2e.fake_backend import FakeBackend
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MASTER_KEY = "sk-test-master-key"
+# Lines LiteLLM prints only when it has a database attached.
+DATABASE_LOG_MARKERS = ("prisma migrate", "Datasource \"client\"", "Prisma migration lock")
 POOL = "gpu-pool"
 OTHER = "other-chat"
 VIDEO = "video"
@@ -218,7 +220,12 @@ class Harness:
                 "PYTHONUNBUFFERED": "1",
             }
         )
-        proc_env.pop("DATABASE_URL", None)
+        # The tests must never reach a real database. Dropping DATABASE_URL is not enough: LiteLLM calls
+        # load_dotenv(), which searches upward from the litellm package directory, so a venv that lives
+        # inside a gateway project picks up that project's .env (and its production DATABASE_URL).
+        for key in [k for k in proc_env if k.startswith("DATABASE_") or k in {"DIRECT_URL", "STORE_MODEL_IN_DB"}]:
+            proc_env.pop(key)
+        proc_env["PYTHON_DOTENV_DISABLED"] = "1"
         proc_env.update(self.env)
         if "IDLE_ROUTER_STATUS_PORT" in proc_env:
             self.status_port = int(proc_env["IDLE_ROUTER_STATUS_PORT"])
@@ -236,11 +243,25 @@ class Harness:
             try:
                 r = await self.client.get(f"{self.proxy_url}/health/liveliness", timeout=2)
                 if r.status_code == 200:
+                    self._assert_no_database()
                     return
             except httpx.HTTPError:
                 pass
             await asyncio.sleep(0.3)
         raise RuntimeError(f"litellm did not become ready, see {self.proxy_log}")
+
+    def _assert_no_database(self) -> None:
+        """Abort the run if the proxy connected to a database anyway (it would write test traffic there)."""
+        log = self.proxy_log.read_text(errors="replace")
+        markers = [m for m in DATABASE_LOG_MARKERS if m in log]
+        if markers:
+            self.keep_tmp = True
+            if self._proxy is not None and self._proxy.returncode is None:
+                self._proxy.kill()
+            raise RuntimeError(
+                f"litellm connected to a database ({', '.join(markers)}); aborting so no test traffic is written "
+                f"there. Use a venv outside any gateway project, see {self.proxy_log}"
+            )
 
     async def stop_proxy(self) -> None:
         if self._proxy is not None and self._proxy.returncode is None:

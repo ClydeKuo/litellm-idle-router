@@ -185,7 +185,14 @@ class Acceptance(E2E):
         results = await asyncio.gather(*(self.h.request(session_id=session, sleep=1) for _ in range(2)))
         self.assertEqual([r["status"] for r in results], [200, 200])
         self.assertEqual(results[0]["backend"], results[1]["backend"])
-        self.assertIn("reason=same_session", self.h.proxy_logs_text())
+        # One request picks; the other follows either via the plugin's session memory (both filters ran
+        # before the first send) or via LiteLLM's pin (written at send time, so it often wins the race).
+        # Which one is timing-dependent; the same_session path itself is covered by the unit tests.
+        lines = [l for l in self.h.proxy_logs_text().splitlines() if f"session={session[:8]} " in l]
+        reasons = sorted(l.split("reason=")[1].split()[0] for l in lines if "reason=" in l)
+        self.assertEqual(reasons.count("picked"), 1, lines)
+        self.assertEqual(len(reasons), 2, lines)
+        self.assertIn(reasons[1] if reasons[0] == "picked" else reasons[0], {"same_session", "pinned"}, lines)
 
     async def test_chat_non_stream_and_responses_smoke(self):
         a = await self.ok(endpoint="chat", stream=False, session_id=new_session())
