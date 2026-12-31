@@ -73,3 +73,31 @@ class Clock:
 
     def __call__(self) -> float:
         return self.t
+
+
+def deployments_with_base(n: int = 5, group: str = GROUP) -> list[dict[str, Any]]:
+    return [
+        {"model_name": group, "litellm_params": {"api_base": f"http://{d['model_info']['id']}:8000/v1"}, **d}
+        for d in deployments(n, group)
+    ]
+
+
+class FakeProber:
+    """Stands in for probe_all: records the URLs it was asked for and answers from ``results``."""
+
+    def __init__(self, results: dict | None = None, yield_first: bool = False, error: Exception | None = None) -> None:
+        self.results = results or {}
+        self.yield_first = yield_first
+        self.error = error
+        self.calls: list[dict[str, str | None]] = []
+
+    async def __call__(self, urls, now):
+        self.calls.append(dict(urls))
+        if self.yield_first:
+            await asyncio.sleep(0)
+        if self.error is not None:
+            raise self.error
+        from idle_router.probe import ProbeResult
+
+        missing = ProbeResult(load=None, ready=False, error="timeout", probed_at=now)
+        return {card: self.results.get(card, missing) for card in urls}

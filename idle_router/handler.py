@@ -7,21 +7,24 @@ import logging
 import random
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
+import httpx
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 
 from idle_router import request_info as ri
 from idle_router import status_server
-from idle_router.selector import choose
+from idle_router.probe import ProbeResult, probe_all, probe_url
+from idle_router.selector import choose, choose_probe
 from idle_router.settings import Settings
 from idle_router.store import CardState, InFlightStore, MemoryInFlightStore
 
 logger = logging.getLogger("idle_router")
 
 SessionKey = tuple[str, str | None, str]  # (group, caller key, session id)
+Prober = Callable[[Mapping[str, str | None], float], Awaitable[dict[str, ProbeResult]]]
 
 
 def configure_logging(level: str) -> None:
@@ -51,6 +54,7 @@ class IdleRouter(CustomLogger):
         store: InFlightStore | None = None,
         rng: random.Random | None = None,
         clock: Callable[[], float] = time.monotonic,
+        prober: Prober | None = None,
     ) -> None:
         super().__init__()
         self.settings = settings
@@ -60,6 +64,10 @@ class IdleRouter(CustomLogger):
         self._sessions: dict[SessionKey, tuple[str, float]] = {}  # -> (card, expires)
         self._status_started = False
         self._status_task: asyncio.Task | None = None
+        self._client: httpx.AsyncClient | None = None
+        self.prober: Prober = prober or self._probe_backends
+        self.last_assigned: dict[str, dict[str, float]] = {}  # probe group -> card -> time of last pick
+        self.last_probes: dict[str, dict[str, ProbeResult]] = {}  # probe group -> card -> last probe result
         configure_logging(settings.log_level)
         if not settings.groups:
             logger.warning("idle_router: IDLE_ROUTER_GROUPS is empty, the plugin will not route any group")
@@ -75,7 +83,9 @@ class IdleRouter(CustomLogger):
                 status_server.start_status_server(
                     self.settings.status_host,
                     self.settings.status_port,
-                    lambda: status_server.render(self.store, self.clock()),
+                    lambda: status_server.render(
+                        self.store, self.clock(), probes=self.last_probes, last_assigned=self.last_assigned
+                    ),
                 )
             )
         except Exception as e:  # noqa: BLE001
@@ -105,11 +115,22 @@ class IdleRouter(CustomLogger):
 
     async def async_close_proxy(self) -> None:
         await self.close_status_server()
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
+
+    # -- backend load probe ----------------------------------------------------------------------
+
+    async def _probe_backends(self, urls: Mapping[str, str | None], now: float) -> dict[str, ProbeResult]:
+        if self._client is None:
+            # Backends are on the local network: never route probes through proxy env vars.
+            self._client = httpx.AsyncClient(trust_env=False)
+        return await probe_all(self._client, urls, self.settings, now)
 
     # -- helpers ---------------------------------------------------------------------------------
 
     def enabled(self, group: str | None) -> bool:
-        return group is not None and group in self.settings.groups
+        return self.settings.routes(group)
 
     @staticmethod
     def _on_expire(group: str, card: str, call_id: str, age: float) -> None:
@@ -142,6 +163,19 @@ class IdleRouter(CustomLogger):
             parts.append(f"{card}:{s.in_flight}/{idle}")
         return " ".join(parts)
 
+    @staticmethod
+    def _describe_probe(states: dict[str, CardState], probes: Mapping[str, ProbeResult]) -> str:
+        parts = []
+        for card, s in states.items():
+            p = probes.get(card)
+            if p is None:
+                parts.append(f"{card}:-+{s.in_flight}/none")
+                continue
+            load = "-" if p.load is None else f"{p.load:g}"
+            state = "ok" if p.ok else (p.error or "not_ready")
+            parts.append(f"{card}:{load}+{s.in_flight}/{state}")
+        return " ".join(parts)
+
     def _log(self, group: str, session: str | None, reason: str, chosen: str, cards: str) -> None:
         logger.info(
             "idle_router group=%s session=%s reason=%s chosen=%s cards=%s",
@@ -168,6 +202,12 @@ class IdleRouter(CustomLogger):
             session = ri.session_id(kwargs)
             if self.settings.test_raise:
                 raise RuntimeError("idle_router test raise")
+            bound = ri.bound_field(kwargs)
+            if bound is not None:
+                # Status/content of a video job, a stored response, a file...: LiteLLM sends it back to the
+                # deployment that owns the object. Picking a card here would send it to the wrong one.
+                self._log(group, session, "bound", "-", bound)
+                return healthy_deployments
             if len(healthy_deployments) <= 1:
                 chosen = ri.deployment_id(healthy_deployments[0]) if healthy_deployments else "-"
                 self._log(group, session, "single", chosen or "-", "")
@@ -186,7 +226,6 @@ class IdleRouter(CustomLogger):
                     self._log(group, session, "pinned", ri.deployment_id(narrowed[0]) or "?", "")
                     return narrowed
 
-            # From here to the acquire there is no await: concurrent requests see this pick.
             failed = ri.failed_cards(kwargs)
             by_card = {}
             for deployment in healthy_deployments:
@@ -197,18 +236,38 @@ class IdleRouter(CustomLogger):
                 self._log(group, session, "all_failed", "-", ",".join(sorted(failed)))
                 return healthy_deployments
             now = self.clock()
-            states = self.store.snapshot(group, by_card, now)
             key: SessionKey | None = (group, ri.caller_key(kwargs), session) if session else None
             chosen = self._remembered(key, list(by_card), now)
             reason = "same_session"
-            if chosen is None:
-                chosen = choose(states, self.rng)
-                reason = "picked"
+            probes: dict[str, ProbeResult] | None = None
+            if chosen is None and self.settings.probes(group):
+                urls = {card: probe_url(ri.api_base(d), self.settings.probe_path) for card, d in by_card.items()}
+                probes = await self.prober(urls, now)
+                now = self.clock()
+                # From here to the acquire there is no await: picks that finished while we were probing are
+                # in this snapshot, and concurrent requests see this pick.
+                states = self.store.snapshot(group, by_card, now)
+                chosen = self._remembered(key, list(by_card), now)  # same new session picked meanwhile?
+                if chosen is None:
+                    chosen = choose_probe(states, probes, self.last_assigned.get(group, {}), self.rng)
+                    reason = "picked_probe" if any(p.ok for p in probes.values()) else "picked_probe_blind"
+            else:
+                # From here to the acquire there is no await: concurrent requests see this pick.
+                states = self.store.snapshot(group, by_card, now)
+                if chosen is None:
+                    chosen = choose(states, self.rng)
+                    reason = "picked"
             call = ri.call_id(kwargs)
             if call is not None:  # without an id no hook could release it; the send hook may still count it
                 self.store.acquire(group, chosen, call, now)
             self._remember(key, chosen, now)
-            self._log(group, session, reason, chosen, self._describe(states, now))
+            if self.settings.probes(group):
+                self.last_assigned.setdefault(group, {})[chosen] = now
+            if probes is not None:
+                self.last_probes.setdefault(group, {}).update(probes)
+                self._log(group, session, reason, chosen, self._describe_probe(states, probes))
+            else:
+                self._log(group, session, reason, chosen, self._describe(states, now))
             return [by_card[chosen]]
         except Exception as e:  # noqa: BLE001 - F9: never fail a request
             logger.warning(

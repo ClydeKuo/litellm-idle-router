@@ -34,3 +34,10 @@ class RequestInfoTest(unittest.TestCase):
     def test_deployment_id(self):
         self.assertEqual(ri.deployment_id({"model_info": {"id": "card-1"}}), "card-1")
         self.assertIsNone(ri.deployment_id({}))
+
+    def test_bound_field(self):
+        self.assertIsNone(ri.bound_field(filter_kwargs("c1", session_id="S")))
+        self.assertEqual(ri.bound_field({"video_id": "video_abc"}), "video_id")
+        self.assertEqual(ri.bound_field({"previous_response_id": "resp_1", "model": "m"}), "previous_response_id")
+        self.assertIsNone(ri.bound_field({"video_id": "", "file_id": None}))
+        self.assertIsNone(ri.bound_field(None))

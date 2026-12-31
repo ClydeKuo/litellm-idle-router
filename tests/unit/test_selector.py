@@ -34,3 +34,42 @@ class SelectorTest(unittest.TestCase):
         states = {"a": st(0), "b": st(0)}
         picks = {choose(states, random.Random(seed)) for seed in range(20)}
         self.assertEqual(picks, {"a", "b"})
+
+
+from idle_router.probe import ProbeResult  # noqa: E402
+from idle_router.selector import choose_probe, rank_probe  # noqa: E402
+
+
+def ok(load):
+    return ProbeResult(load=load, ready=True, error=None, probed_at=0.0)
+
+
+BAD = ProbeResult(load=None, ready=False, error="timeout", probed_at=0.0)
+NOT_READY = ProbeResult(load=0, ready=False, error=None, probed_at=0.0)
+
+
+class ProbeRankTest(unittest.TestCase):
+    def test_smallest_backend_load_plus_in_flight(self):
+        self.assertEqual(rank_probe({"a": st(0), "b": st(0)}, {"a": ok(3), "b": ok(1)}, {}), ["b"])
+        self.assertEqual(rank_probe({"a": st(0), "b": st(2)}, {"a": ok(1), "b": ok(0)}, {}), ["a"])
+
+    def test_failed_and_not_ready_go_last(self):
+        states = {"a": st(0), "b": st(0), "c": st(0)}
+        self.assertEqual(rank_probe(states, {"a": BAD, "b": NOT_READY, "c": ok(9)}, {}), ["c"])
+
+    def test_missing_probe_result_counts_as_failed(self):
+        self.assertEqual(rank_probe({"a": st(0), "b": st(0)}, {"b": ok(5)}, {}), ["b"])
+
+    def test_all_failed_uses_in_flight_then_last_assigned(self):
+        self.assertEqual(rank_probe({"a": st(1), "b": st(0)}, {"a": BAD, "b": BAD}, {}), ["b"])
+        self.assertEqual(rank_probe({"a": st(0), "b": st(0)}, {"a": BAD}, {"a": 5.0, "b": 9.0}), ["a"])
+
+    def test_tie_break_last_assigned_never_first(self):
+        states = {"a": st(0), "b": st(0), "c": st(0)}
+        self.assertEqual(rank_probe(states, {k: ok(0) for k in "abc"}, {"a": 1.0, "b": 2.0}), ["c"])
+
+    def test_full_tie_random(self):
+        picks = {
+            choose_probe({"a": st(0), "b": st(0)}, {"a": ok(0), "b": ok(0)}, {}, random.Random(s)) for s in range(20)
+        }
+        self.assertEqual(picks, {"a", "b"})

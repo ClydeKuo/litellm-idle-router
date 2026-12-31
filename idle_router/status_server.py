@@ -6,32 +6,52 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from idle_router.store import InFlightStore
 
 logger = logging.getLogger("idle_router")
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 _READ_TIMEOUT = 5.0
 _REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed"}
 
 
-def render(store: InFlightStore, now: float) -> dict[str, Any]:
-    """JSON view of the store. ``now`` is on the store's (monotonic) clock."""
+def render(
+    store: InFlightStore,
+    now: float,
+    probes: Mapping[str, Mapping[str, Any]] | None = None,
+    last_assigned: Mapping[str, Mapping[str, float]] | None = None,
+) -> dict[str, Any]:
+    """JSON view of the store. ``now`` is on the store's (monotonic) clock. For probe groups, ``probes``
+    (group -> card -> ProbeResult) and ``last_assigned`` (group -> card -> time) add fields per card."""
     wall_offset = time.time() - now
+    probes = probes or {}
+    last_assigned = last_assigned or {}
     groups: dict[str, Any] = {}
     for group, cards in store.dump(now).items():
-        groups[group] = {
-            card: {
+        out: dict[str, Any] = {}
+        for card, s in sorted(cards.items()):
+            entry: dict[str, Any] = {
                 "in_flight": s.in_flight,
                 "slots": [{"call_id": call, "age_s": round(now - started, 3)} for call, started in s.slots],
                 "last_end_unix": None if s.last_end is None else s.last_end + wall_offset,
                 "idle_s": None if s.last_end is None else round(max(0.0, now - s.last_end), 3),
             }
-            for card, s in sorted(cards.items())
-        }
+            probe = probes.get(group, {}).get(card)
+            if probe is not None:
+                entry.update(
+                    backend_load=probe.load,
+                    ready=probe.ready,
+                    probe_error=probe.error,
+                    probed_age_s=round(max(0.0, now - probe.probed_at), 3),
+                )
+            assigned = last_assigned.get(group, {}).get(card)
+            if assigned is not None:
+                entry["last_assigned_age_s"] = round(max(0.0, now - assigned), 3)
+            out[card] = entry
+        groups[group] = out
     return {"version": VERSION, "groups": groups}
 
 

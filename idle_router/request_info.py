@@ -86,6 +86,27 @@ def caller_key(request_kwargs: Any) -> str | None:
     return None
 
 
+# Request fields that point at an object living on one specific deployment (a video job, a stored
+# response, an uploaded file, ...). LiteLLM routes such a request back to that deployment itself, using
+# the id; the plugin must leave these requests alone or it would send them to a card that does not have
+# the object (a "not found" error).
+BOUND_FIELDS = (
+    "video_id",              # GET/DELETE /v1/videos/{id}, /content, remix, edit, extend
+    "previous_response_id",  # Responses API continuation
+    "response_id",           # GET/DELETE /v1/responses/{id}, cancel, input_items
+    "file_id",
+    "batch_id",
+    "container_id",
+)
+
+
+def bound_field(request_kwargs: Any) -> str | None:
+    """The first field that ties this request to an existing object on one deployment, or None."""
+    if not isinstance(request_kwargs, Mapping):
+        return None
+    return next((name for name in BOUND_FIELDS if _str(request_kwargs.get(name))), None)
+
+
 def failed_cards(request_kwargs: Any) -> frozenset[str]:
     """Deployments that already failed in this request (LiteLLM passes them in, it does not remove them)."""
     if not isinstance(request_kwargs, Mapping):
@@ -102,3 +123,7 @@ def failed_cards(request_kwargs: Any) -> frozenset[str]:
         if isinstance(value, list | tuple | set | frozenset):
             out.update(v for v in value if isinstance(v, str))
     return frozenset(out)
+
+
+def api_base(deployment: Any) -> str | None:
+    return _str(_get(deployment, "litellm_params", "api_base"))

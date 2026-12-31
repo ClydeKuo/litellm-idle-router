@@ -3,7 +3,7 @@
 from idle_router.handler import IdleRouter
 from idle_router.settings import Settings
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 proxy_handler_instance = IdleRouter(Settings.from_env())
 

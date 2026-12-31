@@ -9,7 +9,15 @@ Behaviour is controlled by directives in the last user message text:
     [[hang]]           never reply (until the client goes away, max 120 s)
     [[chunks=<int>]]   number of content chunks when streaming (default 5)
 
-Control endpoints: GET /_log, POST /_reset, POST /_control {"fail_next": n, "status": 500}.
+Video API (like an OpenAI-compatible async video server): POST /v1/videos creates a job that exists
+only on this card; GET /v1/videos/{id} and /content answer 404 "not found" on any other card.
+
+Health (for the backend load probe): GET /health -> {"queued", "running", "ready"}, where
+running counts video jobs still running (see "video_seconds").
+
+Control endpoints: GET /_log, POST /_reset, POST /_control with any of
+{"fail_next": n, "status": 500, "video_seconds": s, "health_queued": n, "health_ready": bool,
+ "health_delay": s, "health_status": code}.
 """
 
 from __future__ import annotations
@@ -41,6 +49,15 @@ class FakeBackend:
         self.fail_status = 500
         self._lock = asyncio.Lock()
         self._runner: web.AppRunner | None = None
+        self.videos: dict[str, dict[str, Any]] = {}
+        self._reset_health()
+
+    def _reset_health(self) -> None:
+        self.video_seconds = 0.0  # how long a new video job stays "in_progress"
+        self.health_queued = 0
+        self.health_ready = True
+        self.health_delay = 0.0
+        self.health_status = 200
 
     # -- lifecycle -------------------------------------------------------------------------------
 
@@ -50,6 +67,10 @@ class FakeBackend:
         app.router.add_post("/chat/completions", self._chat)
         app.router.add_post("/v1/responses", self._responses)
         app.router.add_post("/responses", self._responses)
+        for prefix in ("/v1", ""):
+            app.router.add_post(f"{prefix}/videos", self._video_create)
+            app.router.add_get(f"{prefix}/videos/{{video_id}}", self._video_status)
+            app.router.add_get(f"{prefix}/videos/{{video_id}}/content", self._video_content)
         app.router.add_get("/v1/models", self._models)
         app.router.add_get("/models", self._models)
         app.router.add_get("/health", self._health)
@@ -76,14 +97,27 @@ class FakeBackend:
     async def _models(self, request: web.Request) -> web.Response:
         return web.json_response({"object": "list", "data": [{"id": "fake-model", "object": "model"}]})
 
+    def _running_videos(self) -> int:
+        now = time.time()
+        return sum(1 for job in self.videos.values() if job["_done_at"] > now)
+
     async def _health(self, request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok"})
+        if self.health_delay:
+            await asyncio.sleep(self.health_delay)
+        if self.health_status != 200:
+            return web.json_response({"error": "unhealthy"}, status=self.health_status)
+        return web.json_response({
+            "status": "ok", "ready": self.health_ready,
+            "queued": self.health_queued, "running": self._running_videos(),
+        })
 
     async def _get_log(self, request: web.Request) -> web.Response:
         return web.json_response(self.log)
 
     async def _reset(self, request: web.Request) -> web.Response:
         self.log.clear()
+        self.videos.clear()
+        self._reset_health()
         self.fail_next = 0
         return web.json_response({"ok": True})
 
@@ -91,7 +125,59 @@ class FakeBackend:
         body = await request.json()
         self.fail_next = int(body.get("fail_next", self.fail_next))
         self.fail_status = int(body.get("status", self.fail_status))
+        self.video_seconds = float(body.get("video_seconds", self.video_seconds))
+        self.health_queued = int(body.get("health_queued", self.health_queued))
+        self.health_ready = bool(body.get("health_ready", self.health_ready))
+        self.health_delay = float(body.get("health_delay", self.health_delay))
+        self.health_status = int(body.get("health_status", self.health_status))
         return web.json_response({"ok": True})
+
+    # -- video ---------------------------------------------------------------------------------------
+
+    async def _video_create(self, request: web.Request) -> web.Response:
+        if request.content_type == "application/json":
+            body = await request.json()
+        else:
+            body = {k: v for k, v in (await request.post()).items() if isinstance(v, str)}
+        video_id = f"vid_{self.name}_{uuid.uuid4().hex[:8]}"
+        job = {
+            "id": video_id, "object": "video", "model": str(body.get("model") or "fake-model"),
+            "status": "completed", "progress": 100, "created_at": int(time.time()),
+            "completed_at": int(time.time()), "expires_at": None, "error": None,
+            "remixed_from_video_id": None, "seconds": "1", "size": str(body.get("size") or "960x544"),
+        }
+        job["_done_at"] = time.time() + self.video_seconds
+        self.videos[video_id] = job
+        self.log.append({"tag": None, "api": "video_create", "video_id": video_id, "status": 200, "outcome": "ok"})
+        return web.json_response(self._public(job))
+
+    def _public(self, job: dict[str, Any]) -> dict[str, Any]:
+        running = job["_done_at"] > time.time()
+        return {**{k: v for k, v in job.items() if not k.startswith("_")},
+                "status": "in_progress" if running else "completed", "progress": 50 if running else 100}
+
+    def _video_lookup(self, request: web.Request, api: str) -> dict[str, Any] | None:
+        video_id = request.match_info["video_id"]
+        job = self.videos.get(video_id)
+        self.log.append({"tag": None, "api": api, "video_id": video_id, "status": 200 if job else 404,
+                         "outcome": "ok" if job else "not_found"})
+        return job
+
+    @staticmethod
+    def _video_not_found() -> web.Response:
+        return web.json_response(
+            {"error": {"message": "video not found", "type": "invalid_request_error"}}, status=404
+        )
+
+    async def _video_status(self, request: web.Request) -> web.Response:
+        job = self._video_lookup(request, "video_status")
+        return web.json_response(self._public(job)) if job else self._video_not_found()
+
+    async def _video_content(self, request: web.Request) -> web.Response:
+        job = self._video_lookup(request, "video_content")
+        if not job:
+            return self._video_not_found()
+        return web.Response(body=b"FAKE-MP4 " + job["id"].encode(), content_type="video/mp4")
 
     # -- inference -------------------------------------------------------------------------------
 

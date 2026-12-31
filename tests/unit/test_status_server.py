@@ -54,7 +54,7 @@ class StatusServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(card1["last_end_unix"])
         self.assertIsNone(card1["idle_s"])
         self.assertEqual(body["groups"]["gpu-pool"]["card-2"]["in_flight"], 0)
-        self.assertEqual(body["version"], "0.1.0")
+        self.assertEqual(body["version"], "0.2.0")
 
     async def test_idle_and_last_end(self):
         self.store.acquire("gpu-pool", "card-1", "c1", self.clock() - 10)
@@ -130,3 +130,28 @@ class SetupProxyTest(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs("idle_router", "ERROR"):
                 self.assertIsNone(await router.async_setup_proxy())
         await router.async_close_proxy()
+
+
+class RenderProbeTest(unittest.TestCase):
+    def test_probe_fields(self):
+        from idle_router.probe import ProbeResult
+
+        store, now = MemoryInFlightStore(3600), 1000.0
+        store.snapshot("video", ["v1", "v2"], now)
+        body = status_server.render(
+            store, now,
+            probes={"video": {"v1": ProbeResult(2, True, None, now - 1), "v2": ProbeResult(None, False, "timeout", now)}},
+            last_assigned={"video": {"v1": now - 3}},
+        )
+        v1, v2 = body["groups"]["video"]["v1"], body["groups"]["video"]["v2"]
+        self.assertEqual((v1["backend_load"], v1["ready"], v1["probe_error"]), (2, True, None))
+        self.assertAlmostEqual(v1["probed_age_s"], 1.0, places=3)
+        self.assertAlmostEqual(v1["last_assigned_age_s"], 3.0, places=3)
+        self.assertEqual((v2["backend_load"], v2["probe_error"]), (None, "timeout"))
+        self.assertNotIn("last_assigned_age_s", v2)
+        self.assertEqual(v1["in_flight"], 0)
+
+    def test_without_probe_info_unchanged(self):
+        store = MemoryInFlightStore(3600)
+        store.snapshot("gpu-pool", ["c1"], 1.0)
+        self.assertNotIn("backend_load", status_server.render(store, 1.0)["groups"]["gpu-pool"]["c1"])

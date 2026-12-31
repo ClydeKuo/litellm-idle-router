@@ -10,7 +10,7 @@ import os
 import unittest
 import uuid
 
-from tests.e2e.harness import OTHER, POOL, Harness, free_port
+from tests.e2e.harness import OTHER, POOL, VIDEO, Harness, free_port
 
 CARDS = [f"card-{i}" for i in range(1, 6)]
 
@@ -201,6 +201,111 @@ class Acceptance(E2E):
         d = await self.ok(endpoint="responses", stream=True, session_id=new_session())
         self.assertEqual(len({a["backend"], b["backend"], c["backend"], d["backend"]}), 4)
         await self.h.wait_released()
+
+
+class BoundRequests(E2E):
+    """Requests tied to an object on one deployment must go back to it, even with the group enabled."""
+
+    extra_env = {"IDLE_ROUTER_GROUPS": f"{POOL},{VIDEO}"}
+
+    async def test_video_status_and_content_go_to_creating_card(self):
+        headers = self.h.headers(None)
+        r = await self.h.client.post(
+            f"{self.h.proxy_url}/v1/videos", headers=headers,
+            json={"model": VIDEO, "prompt": "a paper boat", "size": "960x544"},
+        )
+        self.assertEqual(r.status_code, 200, r.text[:500])
+        video_id = r.json()["id"]
+        creator = next(
+            name for name, b in self.h.backends.items()
+            if any(e.get("api") == "video_create" for e in b.log)
+        )
+        # With 2 video cards, a plugin that re-picks these would get all 9 right with probability 1/512.
+        for _ in range(8):
+            s = await self.h.client.get(f"{self.h.proxy_url}/v1/videos/{video_id}", headers=headers)
+            self.assertEqual(s.status_code, 200, s.text[:500])
+            self.assertEqual(s.json()["status"], "completed")
+        c = await self.h.client.get(f"{self.h.proxy_url}/v1/videos/{video_id}/content", headers=headers)
+        self.assertEqual(c.status_code, 200, c.text[:500])
+        self.assertIn(creator.encode(), c.content)
+        lookups = [e for b in self.h.backends.values() for e in b.log if e.get("api") in {"video_status", "video_content"}]
+        self.assertEqual({e["outcome"] for e in lookups}, {"ok"}, lookups)
+        logs = self.h.proxy_logs_text()
+        self.assertIn("reason=bound", logs)
+        self.assertIn("video_id", logs)
+
+
+class ProbeRouting(E2E):
+    """Video group routed by the backends' own backlog (GET /health on the fake cards)."""
+
+    extra_env = {
+        "IDLE_ROUTER_PROBE_GROUPS": VIDEO,
+        "IDLE_ROUTER_PROBE_LOAD_FIELDS": "queued,running",
+        "IDLE_ROUTER_PROBE_READY_FIELD": "ready",
+        "IDLE_ROUTER_PROBE_TIMEOUT_SECONDS": "0.5",
+    }
+
+    async def control(self, name: str, **settings) -> None:
+        r = await self.h.client.post(f"http://127.0.0.1:{self.h.backends[name].port}/_control", json=settings)
+        self.assertEqual(r.status_code, 200)
+
+    async def submit(self) -> tuple[int, str | None]:
+        r = await self.h.client.post(
+            f"{self.h.proxy_url}/v1/videos", headers=self.h.headers(None),
+            json={"model": VIDEO, "prompt": "a paper boat", "size": "960x544"},
+        )
+        if r.status_code != 200:
+            return r.status_code, None
+        video_id = r.json()["id"]
+        owner = next((n for n, b in self.h.backends.items() if any(
+            e.get("api") == "video_create" and e.get("video_id") and e["video_id"] in _decode(video_id)
+            for e in b.log)), None)
+        return r.status_code, owner
+
+    async def test_submit_goes_to_smallest_backlog(self):
+        for name in ("video-1", "video-2"):
+            await self.control(name, video_seconds=30)
+        await self.control("video-1", health_queued=3)
+        owners = [(await self.submit())[1] for _ in range(4)]
+        self.assertEqual(owners, ["video-2", "video-2", "video-2", "video-1"])
+        self.assertIn("reason=picked_probe ", self.h.proxy_logs_text())
+
+    async def test_burst_spreads(self):
+        for name in ("video-1", "video-2"):
+            await self.control(name, video_seconds=30)
+        results = await asyncio.gather(*(self.submit() for _ in range(4)))
+        self.assertEqual([s for s, _ in results], [200] * 4)
+        owners = [o for _, o in results]
+        self.assertEqual(sorted(owners.count(n) for n in ("video-1", "video-2")), [2, 2], owners)
+
+    async def test_probe_down_avoided_and_blind_fallback(self):
+        await self.control("video-1", health_status=503)
+        owners = [(await self.submit())[1] for _ in range(3)]
+        self.assertEqual(owners, ["video-2"] * 3)
+        await self.control("video-2", health_status=503)
+        status, owner = await self.submit()
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(owner)
+        self.assertIn("reason=picked_probe_blind", self.h.proxy_logs_text())
+
+    async def test_slow_probe_bounded(self):
+        await self.control("video-1", health_delay=5)
+        t0 = asyncio.get_running_loop().time()
+        status, owner = await self.submit()
+        self.assertEqual(status, 200)
+        self.assertLess(asyncio.get_running_loop().time() - t0, 2.0)
+        self.assertEqual(owner, "video-2")
+
+
+def _decode(video_id: str) -> str:
+    """LiteLLM wraps the backend's id in a base64 id; the backend id is inside the decoded text."""
+    import base64
+
+    raw = video_id.removeprefix("video_")
+    try:
+        return base64.b64decode(raw + "=" * (-len(raw) % 4)).decode(errors="replace")
+    except ValueError:
+        return video_id
 
 
 class BackendTimeout(E2E):

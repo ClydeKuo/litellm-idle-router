@@ -17,6 +17,7 @@ For a new session (or a request without a session ID), the plugin compares the c
 Other behavior:
 
 - **Pinned sessions pass through.** The plugin first calls LiteLLM's built-in session-affinity check (read-only). If that check finds a pinned card, the plugin returns it unchanged. The plugin never reads, writes or deletes pin records; LiteLLM still writes them (including re-pins from `session_affinity_repin_on_failover`).
+- **Requests tied to an existing object pass through.** Video status/content/delete (`video_id`), Responses API continuations (`previous_response_id`), and requests carrying `response_id`, `file_id`, `batch_id` or `container_id` refer to something that lives on one deployment. LiteLLM routes them back to it using the id, so the plugin returns the candidates unchanged (`reason=bound`).
 - **Concurrent requests of the same new session go to the same card.** LiteLLM writes the pin only right before the request is sent, so the plugin remembers the card it just picked for each session (keyed by caller key + session ID), for 120 seconds by default.
 - **Retries avoid cards that failed.** Cards that already failed during this request are excluded.
 - Every request to an enabled group is counted, including requests of pinned sessions.
@@ -69,6 +70,36 @@ export IDLE_ROUTER_GROUPS=gpu-pool      # comma-separated model_name values from
 
 `IDLE_ROUTER_TEST_RAISE=1` is for tests only: it makes the plugin raise internally to exercise the fallback.
 
+## Backend load probe (asynchronous job backends)
+
+Some backends answer a submit in a fraction of a second and then run the job for minutes (e.g. `POST /v1/videos`
+returns `queued`). The gateway never sees that work, so in-flight counts cannot balance it. If the backend
+reports its own backlog on an HTTP endpoint, the plugin can ask it instead.
+
+For a **probe group**, each new request (not `bound`, not pinned) probes every candidate in parallel and goes to
+the best card by, in order:
+
+1. answered and ready (a failed probe, a malformed reply or `ready: false` puts the card last);
+2. smallest `sum of the load fields + this plugin's unanswered requests to that card`;
+3. least recently assigned by the plugin (never assigned = first);
+4. random.
+
+| Variable | Default | Description |
+|---|---|---|
+| `IDLE_ROUTER_PROBE_GROUPS` | empty | Model groups routed by backend load, comma-separated. They do not need to be in `IDLE_ROUTER_GROUPS`. |
+| `IDLE_ROUTER_PROBE_LOAD_FIELDS` | empty | **Required with probe groups.** Top-level JSON number fields to sum, e.g. `queued,running`. If empty, probing is disabled and the probe groups use the idle-first rule (WARNING at startup). |
+| `IDLE_ROUTER_PROBE_PATH` | `/health` | Appended to the origin of each deployment's `api_base`: `http://h:8000/v1` → `http://h:8000/health`. |
+| `IDLE_ROUTER_PROBE_READY_FIELD` | unset | Optional top-level boolean; `false` marks the card not ready. Absent in a reply = ready. |
+| `IDLE_ROUTER_PROBE_TIMEOUT_SECONDS` | `0.5` | Total time allowed for one probe, connect to last byte (all cards are probed in parallel). |
+
+Example: with `IDLE_ROUTER_PROBE_GROUPS=video` and `IDLE_ROUTER_PROBE_LOAD_FIELDS=queued,running`,
+a reply `{"queued": 1, "running": 1, "ready": true}` counts as a backlog of 2.
+
+A missing, non-numeric (booleans, NaN and Infinity included) or negative load field, a non-boolean ready field, a non-JSON body, an
+HTTP status other than 200, a timeout or a connection error count as a failed probe; the reason appears in the log
+and on `/status`. Probe requests ignore proxy environment variables. A probe problem never fails a request: at worst
+it adds one probe timeout.
+
 ## Logs
 
 Every pick for an enabled group logs one INFO line:
@@ -82,6 +113,9 @@ idle_router group=gpu-pool session=1f3a9c2e reason=picked chosen=card-4 cards=ca
 - `reason`:
   - `picked`: chosen by the plugin;
   - `pinned`: already pinned, passed through;
+  - `picked_probe`: probe group, picked by backend load;
+  - `picked_probe_blind`: probe group, no card answered usably, picked by in flight / least recently assigned;
+  - `bound`: tied to an existing object (video job, stored response, ...); handed back to LiteLLM unchanged, the field name is logged;
   - `same_session`: a new session following the card just picked for it;
   - `single`: only one candidate left;
   - `all_failed`: every candidate already failed in this request; handed back to LiteLLM unchanged;
@@ -96,13 +130,14 @@ curl -s http://127.0.0.1:9101/status
 ```
 
 ```json
-{"version": "0.1.0", "groups": {"gpu-pool": {
+{"version": "0.2.0", "groups": {"gpu-pool": {
   "card-1": {"in_flight": 1, "slots": [{"call_id": "…", "age_s": 3.2}], "last_end_unix": 1798000000.1, "idle_s": null},
   "card-2": {"in_flight": 0, "slots": [], "last_end_unix": 1798000010.5, "idle_s": 35.2}}}}
 ```
 
 - The endpoint has **no authentication** and listens on 127.0.0.1 by default. Do not expose it outside the gateway host.
 - Only `GET /status` is supported.
+- Cards of probe groups also show the last probe (`backend_load`, `ready`, `probe_error`, `probed_age_s`) and `last_assigned_age_s`.
 - If the port is taken, the plugin logs one ERROR and the gateway keeps running.
 
 ## How counts are kept accurate
@@ -123,6 +158,7 @@ Which callbacks fire, and when, was measured on 1.113.3; see [`docs/probe-result
   - To catch `/v1/messages` streams cut off mid-way, the plugin overrides `async_post_call_streaming_iterator_hook`. Once any callback overrides this hook, LiteLLM sends **all** streaming requests (including groups not enabled) through its full streaming path instead of the fast path.
   - The full path keeps emitted chunks for accounting, and success logging moves to a background task.
   - Bytes received by clients are unchanged and the plugin does not change card selection for those requests. The cost is some extra memory and CPU.
+- **Asynchronous job APIs (e.g. video generation)**: the plugin only sees the submit request; the job itself runs on the backend afterwards. With the group in `IDLE_ROUTER_GROUPS` only, enabling it is safe (status/content pass through as `bound`) but does not balance by generation load: make it a probe group instead (see "Backend load probe").
 - **Client disconnects while its request is queued**: LiteLLM does not withdraw a request already sent to the backend; it stays queued on that card until the card gets to it (and the backend notices the client is gone). Until then it is honestly counted as in flight; afterwards it is released immediately, without waiting for the stale timeout.
 
 ## Tests
@@ -158,6 +194,11 @@ The test config uses a typical setup for this plugin (session_affinity, repin_on
 | 7 5 simultaneous new sessions land on 5 cards | `test_07_burst_five_new_sessions` |
 | 8 Plugin internal error: request still succeeds | `test_08_internal_exception_fallback` |
 | 9 Groups not enabled are untouched | `test_09_disabled_group_untouched` |
+| Requests tied to an object (video status/content) go back to the card that owns it, with the group enabled | `test_video_status_and_content_go_to_creating_card` |
+| Probe group: submit goes to the smallest backlog | `test_submit_goes_to_smallest_backlog` |
+| Probe group: simultaneous submits spread | `test_burst_spreads` |
+| Probe group: a card whose probe fails is avoided; all probes failing still serves | `test_probe_down_avoided_and_blind_fallback` |
+| Probe group: a slow probe is bounded by the timeout | `test_slow_probe_bounded` |
 | 10 LiteLLM 1.113.3 | `run_tests.sh` checks the version |
 
 Re-probe callback behavior (recommended before upgrading LiteLLM): `.venv/bin/python -m tests.probe.run_probe`.
